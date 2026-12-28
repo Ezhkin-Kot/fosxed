@@ -3,7 +3,22 @@
 A small command-line utility for controlling GPU dithering and configuring HiDPI
 on external macOS displays.
 
-## Build
+## Install from GitHub Releases
+
+The prebuilt binary is for **Apple Silicon** Macs. Download `v0.0.1` and install
+it in `~/.local/bin` without `sudo`. On Intel, use the source build below.
+
+```sh
+(
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/fosxed.XXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fL 'https://github.com/Ezhkin-Kot/fosxed/releases/latest/download/fosxed' -o "$tmp/fosxed"
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$tmp/fosxed" "$HOME/.local/bin/fosxed"
+)
+```
+
+## Build from source
 
 Requirements: macOS and Rust 1.88 or later. Installing HiDPI overrides requires
 macOS 26 or later. Dithering control requires a driver exposing the
