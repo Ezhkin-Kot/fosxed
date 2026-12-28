@@ -1,3 +1,5 @@
+mod hidpi;
+
 use std::env;
 use std::ffi::{c_char, c_void, CString};
 use std::path::PathBuf;
@@ -184,7 +186,7 @@ fn with_services(mut action: impl FnMut(usize, Option<bool>, IoService)) -> usiz
 }
 
 fn print_status() {
-    println!("nodither");
+    println!("fosxed");
     println!("Display services:");
     let states = scan();
     if states.is_empty() {
@@ -243,7 +245,7 @@ fn change(enabled: bool) {
 }
 
 fn watch() {
-    println!("nodither is watching for external displays. Press Ctrl+C to stop.");
+    println!("fosxed is watching for external displays. Press Ctrl+C to stop.");
     let mut previous: Option<Vec<DisplayState>> = None;
     loop {
         let states = scan();
@@ -278,8 +280,8 @@ fn agent_paths() -> Option<(PathBuf, PathBuf)> {
     let home = env::var_os("HOME")?;
     let home = PathBuf::from(home);
     Some((
-        home.join("Library/LaunchAgents/com.nodither.agent.plist"),
-        home.join("Library/Logs/nodither.log"),
+        home.join("Library/LaunchAgents/com.fosxed.agent.plist"),
+        home.join("Library/Logs/fosxed.log"),
     ))
 }
 
@@ -295,7 +297,7 @@ fn install_agent() -> Result<(), String> {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.nodither.agent</string>
+  <key>Label</key><string>com.fosxed.agent</string>
   <key>ProgramArguments</key><array><string>{}</string><string>watch</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -358,14 +360,16 @@ unsafe extern "C" {
 }
 
 fn usage() {
-    println!("nodither — control GPU dithering on external displays\n");
+    println!("fosxed — Fix OS X Extended Display\n");
+    println!("Control GPU dithering and configure HiDPI on external macOS displays.\n");
     println!("Usage:");
-    println!("  nodither status          Show display services and dithering state");
-    println!("  nodither disable         Disable dithering on external displays");
-    println!("  nodither enable          Enable dithering on external displays");
-    println!("  nodither watch           Monitor display changes and keep dithering disabled");
-    println!("  nodither install-agent   Install and start a per-user LaunchAgent");
-    println!("  nodither uninstall-agent Stop and remove the LaunchAgent");
+    println!("  fosxed status          Show display services and dithering state");
+    println!("  fosxed disable         Disable dithering on external displays");
+    println!("  fosxed enable          Enable dithering on external displays");
+    println!("  fosxed watch           Monitor display changes and keep dithering disabled");
+    println!("  fosxed hidpi [status|plan|install] [--display ID] [--size WIDTHxHEIGHT]");
+    println!("  fosxed install-agent   Install and start a per-user LaunchAgent");
+    println!("  fosxed uninstall-agent Stop and remove the LaunchAgent");
 }
 
 fn main() {
@@ -375,6 +379,13 @@ fn main() {
         "disable" => change(false),
         "enable" => change(true),
         "watch" => watch(),
+        "hidpi" => {
+            let args: Vec<_> = env::args().skip(2).collect();
+            if let Err(e) = hidpi::run(&args) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
         "install-agent" => {
             if let Err(e) = install_agent() {
                 eprintln!("Error: {}", e);
