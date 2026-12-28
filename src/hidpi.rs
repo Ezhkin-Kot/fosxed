@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
 
-use super::{kCFBooleanTrue, CFRelease, CFTypeRef};
+use crate::platform::{kCFBooleanTrue, CFTypeRef, OwnedCf};
 
 type DisplayId = u32;
-const OVERRIDES: &str = "/Library/Displays/Contents/Resources/Overrides";
+const LIBRARY: &str = "/Library";
+const OVERRIDE_SUBDIR: &str = "Displays/Contents/Resources/Overrides";
+const OVERRIDE_SCRIPT: &str = include_str!("hidpi_override.sh");
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -41,24 +43,6 @@ unsafe extern "C" {
     ) -> CFTypeRef;
     fn CFArrayGetCount(array: CFTypeRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
-}
-
-struct OwnedCf(CFTypeRef);
-
-impl OwnedCf {
-    fn new(value: CFTypeRef, error: &'static str) -> Result<Self, String> {
-        if value.is_null() {
-            Err(error.into())
-        } else {
-            Ok(Self(value))
-        }
-    }
-}
-
-impl Drop for OwnedCf {
-    fn drop(&mut self) {
-        unsafe { CFRelease(self.0) }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,57 +121,49 @@ impl fmt::Display for Mode {
 }
 
 fn external_displays() -> Result<Vec<DisplayId>, String> {
-    let mut count = 0;
-    let error = unsafe { CGGetOnlineDisplayList(0, ptr::null_mut(), &mut count) };
-    if error != 0 {
-        return Err(format!(
-            "Cannot count online displays (CoreGraphics error {error})"
-        ));
+    // A full buffer may have been truncated; retry with room for hot-plugged displays.
+    for capacity in [16u32, 32, 64, 128, 256] {
+        let mut ids = vec![0; capacity as usize];
+        let mut count = 0;
+        let error = unsafe { CGGetOnlineDisplayList(capacity, ids.as_mut_ptr(), &mut count) };
+        if error != 0 {
+            return Err(format!(
+                "Cannot list online displays (CoreGraphics error {error})"
+            ));
+        }
+        if count < capacity {
+            ids.truncate(count as usize);
+            ids.retain(|&id| unsafe { CGDisplayIsBuiltin(id) == 0 });
+            return Ok(ids);
+        }
     }
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut ids = vec![0; count as usize];
-    let error = unsafe { CGGetOnlineDisplayList(count, ids.as_mut_ptr(), &mut count) };
-    if error != 0 {
-        return Err(format!(
-            "Cannot list online displays (CoreGraphics error {error})"
-        ));
-    }
-    ids.truncate(count as usize);
-    ids.retain(|&id| unsafe { CGDisplayIsBuiltin(id) == 0 });
-    Ok(ids)
+    Err("Too many online displays to list reliably".into())
 }
 
 fn current_mode(id: DisplayId) -> Result<Mode, String> {
-    let mode = OwnedCf::new(
-        unsafe { CGDisplayCopyDisplayMode(id) },
-        "Cannot read current mode",
-    )?;
-    Ok(unsafe { Mode::read(mode.0) })
+    let mode = unsafe { OwnedCf::from_retained(CGDisplayCopyDisplayMode(id)) }
+        .ok_or("Cannot read current mode")?;
+    Ok(unsafe { Mode::read(mode.as_ptr()) })
 }
 
 fn matching_modes(id: DisplayId, logical: Size, pixels: Size) -> Result<Vec<Mode>, String> {
     // Both keys and values are process-lifetime CF constants.
-    let options = OwnedCf::new(
-        unsafe {
-            CFDictionaryCreate(
-                ptr::null(),
-                &kCGDisplayShowDuplicateLowResolutionModes,
-                &kCFBooleanTrue,
-                1,
-                ptr::null(),
-                ptr::null(),
-            )
-        },
-        "Cannot create display-mode options",
-    )?;
-    let modes = OwnedCf::new(
-        unsafe { CGDisplayCopyAllDisplayModes(id, options.0) },
-        "Cannot enumerate display modes",
-    )?;
-    Ok((0..unsafe { CFArrayGetCount(modes.0) })
-        .map(|index| unsafe { Mode::read(CFArrayGetValueAtIndex(modes.0, index)) })
+    let options = unsafe {
+        OwnedCf::from_retained(CFDictionaryCreate(
+            ptr::null(),
+            &kCGDisplayShowDuplicateLowResolutionModes,
+            &kCFBooleanTrue,
+            1,
+            ptr::null(),
+            ptr::null(),
+        ))
+    }
+    .ok_or("Cannot create display-mode options")?;
+    let modes =
+        unsafe { OwnedCf::from_retained(CGDisplayCopyAllDisplayModes(id, options.as_ptr())) }
+            .ok_or("Cannot enumerate display modes")?;
+    Ok((0..unsafe { CFArrayGetCount(modes.as_ptr()) })
+        .map(|index| unsafe { Mode::read(CFArrayGetValueAtIndex(modes.as_ptr(), index)) })
         .filter(|mode| mode.usable && mode.logical == logical && mode.pixels == pixels)
         .collect())
 }
@@ -197,7 +173,7 @@ fn model(id: DisplayId) -> (u32, u32) {
 }
 
 fn path_for(vendor: u32, product: u32) -> PathBuf {
-    Path::new(OVERRIDES).join(format!(
+    Path::new(LIBRARY).join(OVERRIDE_SUBDIR).join(format!(
         "DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}"
     ))
 }
@@ -223,6 +199,7 @@ fn profile(vendor: u32, product: u32, backing: Size) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Managed by fosxed: display override v1 -->
 <plist version="1.0">
 <dict>
     <key>DisplayVendorID</key><integer>{vendor}</integer>
@@ -235,27 +212,28 @@ fn profile(vendor: u32, product: u32, backing: Size) -> String {
     )
 }
 
-// Install a complete, root-owned file without replacing an existing override.
-// The destination and its parents are under the system-wide /Library directory.
-const INSTALL_SCRIPT: &str = r#"
-set -eu
-umask 022
-dest=$1
-dir=${dest%/*}
-/bin/mkdir -p "$dir"
-if [ -e "$dest" ] || [ -L "$dest" ]; then
-    printf 'Override already exists: %s\n' "$dest" >&2
-    exit 1
-fi
-tmp=$(/usr/bin/mktemp "$dir/.fosxed.XXXXXX")
-trap '/bin/rm -f "$tmp"' EXIT
-/bin/cat > "$tmp"
-/usr/bin/plutil -lint -s "$tmp"
-/bin/chmod 0644 "$tmp"
-/bin/ln -h "$tmp" "$dest"
-"#;
+fn supported_model(vendor: u32, product: u32) -> bool {
+    // IOGraphicsTypes.h: unknown vendor ('unkn') and generic product (0x717).
+    !matches!(vendor, 0 | 0x610 | 0x756e6b6e) && !matches!(product, 0 | 0x717)
+}
 
-fn install(path: &Path, xml: &str) -> Result<(), String> {
+fn parse_model(value: &str) -> Result<(u32, u32), String> {
+    let invalid = || "Expected hexadecimal VENDOR:PRODUCT, e.g. 4c23:2450".to_string();
+    let (vendor, product) = value.split_once(':').ok_or_else(invalid)?;
+    let parse = |part: &str| {
+        if !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        u32::from_str_radix(part, 16).map_err(|_| invalid())
+    };
+    let pair = (parse(vendor)?, parse(product)?);
+    if !supported_model(pair.0, pair.1) {
+        return Err("Cannot manage overrides for Apple or unidentified display models".into());
+    }
+    Ok(pair)
+}
+
+fn check_install_os() -> Result<(), String> {
     let version = Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
         .output()
@@ -267,30 +245,102 @@ fn install(path: &Path, xml: &str) -> Result<(), String> {
     if !version.status.success() || !matches!(major, Some(26..)) {
         return Err("Installing HiDPI overrides requires macOS 26 or later".into());
     }
-    let mut child = Command::new("/usr/bin/sudo")
-        .args(["--", "/bin/sh", "-c", INSTALL_SCRIPT, "fosxed-hidpi"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Cannot start the override installer: {e}"))?;
-    let written = child.stdin.take().unwrap().write_all(xml.as_bytes());
-    let status = child
-        .wait()
-        .map_err(|e| format!("Cannot wait for the override installer: {e}"))?;
-    if !status.success() {
-        return Err(format!("Override installation failed ({status})"));
-    }
-    written.map_err(|e| format!("Cannot send override to the installer: {e}"))
+    Ok(())
 }
 
-pub(super) fn run(args: &[String]) -> Result<(), String> {
-    let action = args.first().map_or("status", String::as_str);
-    if !matches!(action, "status" | "plan" | "install") {
-        return Err("Expected hidpi status, plan, or install".into());
+fn override_command(root: &Path, owner: &str, action: &str, vendor: u32, product: u32) -> Command {
+    let mut cmd = if root == Path::new(LIBRARY) {
+        let mut cmd = Command::new("/usr/bin/sudo");
+        cmd.args(["--", "/bin/sh"]);
+        cmd
+    } else {
+        Command::new("/bin/sh")
+    };
+    cmd.args(["-c", OVERRIDE_SCRIPT, "fosxed-hidpi"])
+        .arg(root)
+        .args([
+            owner,
+            action,
+            &format!("{vendor:x}"),
+            &format!("{product:x}"),
+        ]);
+    cmd
+}
+
+fn manage_override(vendor: u32, product: u32, xml: Option<&str>) -> Result<(), String> {
+    let action = if xml.is_some() {
+        "install"
+    } else {
+        "uninstall"
+    };
+    let mut command = override_command(Path::new(LIBRARY), "0", action, vendor, product);
+    let mut child = command
+        .stdin(if xml.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .spawn()
+        .map_err(|e| format!("Cannot start override helper: {e}"))?;
+    let written = xml.map_or(Ok(()), |xml| {
+        child.stdin.take().unwrap().write_all(xml.as_bytes())
+    });
+    let status = child
+        .wait()
+        .map_err(|e| format!("Cannot wait for override helper: {e}"))?;
+    if !status.success() {
+        return Err(format!("Override {action} failed ({status})"));
     }
+    written.map_err(|e| format!("Cannot send profile to override helper: {e}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Status,
+    Plan,
+    Install,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    Display {
+        action: Action,
+        display: Option<DisplayId>,
+        size: Option<Size>,
+    },
+    Uninstall {
+        vendor: u32,
+        product: u32,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HidpiCommand(Request);
+
+pub(crate) fn parse(args: &[String]) -> Result<HidpiCommand, String> {
+    if args.first().is_some_and(|a| a == "uninstall") {
+        let [_, flag, model] = args else {
+            return Err("Usage: fosxed hidpi uninstall --model VENDOR:PRODUCT".into());
+        };
+        if flag != "--model" {
+            return Err("Usage: fosxed hidpi uninstall --model VENDOR:PRODUCT".into());
+        }
+        let (vendor, product) = parse_model(model)?;
+        return Ok(HidpiCommand(Request::Uninstall { vendor, product }));
+    }
+    let (action, options) = match args.split_first() {
+        Some((action, options)) if !action.starts_with("--") => (action.as_str(), options),
+        _ => ("status", args),
+    };
+    let action = match action {
+        "status" => Action::Status,
+        "plan" => Action::Plan,
+        "install" => Action::Install,
+        _ => return Err("Expected hidpi status, plan, install, or uninstall".into()),
+    };
     let mut display = None;
     let mut size = None;
-    for pair in args.get(1..).unwrap_or_default().chunks(2) {
+    for pair in options.chunks(2) {
         match pair {
             [flag, value] if flag == "--display" && display.is_none() => {
                 display = Some(
@@ -303,30 +353,77 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             _ => return Err("Expected optional --display ID and --size WIDTHxHEIGHT".into()),
         }
     }
-    let ids = external_displays()?;
-    let targets = match display {
-        Some(id) if ids.contains(&id) => vec![id],
-        Some(id) => return Err(format!("Display {id} is not an online external display")),
-        None if action == "status" || ids.len() == 1 => ids,
-        None if ids.is_empty() => return Err("No online external display".into()),
-        None => {
-            return Err(
-                "Multiple external displays; run hidpi status and select --display ID".into(),
-            )
+    Ok(HidpiCommand(Request::Display {
+        action,
+        display,
+        size,
+    }))
+}
+
+fn select_displays(
+    ids: Vec<DisplayId>,
+    action: Action,
+    display: Option<DisplayId>,
+) -> Result<Vec<DisplayId>, String> {
+    match display {
+        Some(id) if ids.contains(&id) => Ok(vec![id]),
+        Some(id) => Err(format!("Display {id} is not an online external display")),
+        None if action == Action::Status || ids.len() == 1 => Ok(ids),
+        None if ids.is_empty() => Err("No online external display".into()),
+        None => Err("Multiple external displays; run hidpi status and select --display ID".into()),
+    }
+}
+
+pub(crate) fn run(command: HidpiCommand) -> Result<(), String> {
+    match command.0 {
+        Request::Display {
+            action,
+            display,
+            size,
+        } => run_display(action, display, size),
+        Request::Uninstall { vendor, product } => {
+            println!(
+                "Removing managed profile: {}",
+                path_for(vendor, product).display()
+            );
+            io::stdout().flush().map_err(|e| e.to_string())?;
+            manage_override(vendor, product, None)?;
+            println!("Removed. Restart to reload display modes.");
+            Ok(())
         }
-    };
+    }
+}
+
+fn run_display(
+    action: Action,
+    display: Option<DisplayId>,
+    size: Option<Size>,
+) -> Result<(), String> {
+    let targets = select_displays(external_displays()?, action, display)?;
     if targets.is_empty() {
         println!("No online external display.");
     }
+    let mut partial_status = false;
     for id in targets {
         let (vendor, product) = model(id);
         let rotation = unsafe { CGDisplayRotation(id) };
-        let current = current_mode(id)?;
-        let logical = size.unwrap_or(current.logical);
-        let backing = logical.doubled()?;
         println!("Display {id} ({vendor:x}:{product:x}, rotation {rotation}°)");
-        println!("  Current: {current}");
-        let matches = matching_modes(id, logical, backing)?;
+        let query = || {
+            let current = current_mode(id)?;
+            println!("  Current: {current}");
+            let logical = size.unwrap_or(current.logical);
+            let backing = logical.doubled()?;
+            matching_modes(id, logical, backing).map(|modes| (logical, backing, modes))
+        };
+        let (logical, backing, matches) = match query() {
+            Ok(result) => result,
+            Err(error) if action == Action::Status && display.is_none() => {
+                eprintln!("Display {id}: {error}");
+                partial_status = true;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if matches.is_empty() {
             println!("  HiDPI {logical} -> {backing}: not available");
         } else {
@@ -334,16 +431,15 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             for mode in matches {
                 println!("    {mode}");
             }
-            if action != "status" {
+            if action != Action::Status {
                 println!("No override needed. Select the HiDPI mode in System Settings if listed.");
             }
             continue;
         }
-        if action == "status" {
+        if action == Action::Status {
             continue;
         }
-        if unsafe { CGDisplayIsInMirrorSet(id) } != 0 || matches!(vendor, 0 | 0x610) || product == 0
-        {
+        if unsafe { CGDisplayIsInMirrorSet(id) } != 0 || !supported_model(vendor, product) {
             return Err(
                 "Cannot prepare overrides for mirrored, Apple, or unidentified displays".into(),
             );
@@ -360,20 +456,83 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         println!("  Unrotated HiDPI buffer: {native_backing}");
         println!("  Override path: {}", path.display());
         println!("  Applies to every display with this vendor/product ID.");
-        if action == "plan" {
+        if action == Action::Plan {
             println!("  No changes made.\n\n{xml}");
         } else {
             io::stdout().flush().map_err(|e| e.to_string())?;
-            install(&path, &xml)?;
+            check_install_os()?;
+            let online = external_displays()?;
+            if !online.contains(&id)
+                || (display.is_none() && online.len() != 1)
+                || model(id) != (vendor, product)
+                || unsafe { CGDisplayIsInMirrorSet(id) != 0 || CGDisplayRotation(id) != rotation }
+                || (size.is_none() && current_mode(id)?.logical != logical)
+            {
+                return Err("Display configuration changed; run hidpi plan again".into());
+            }
+            manage_override(vendor, product, Some(&xml))?;
             println!("Installed. Restart, select {logical} HiDPI in System Settings, then run hidpi status to verify.");
         }
     }
-    Ok(())
+    if partial_status {
+        Err("Cannot read all external displays".into())
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_requests_without_accessing_displays() {
+        let parse_args =
+            |args: &[&str]| parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            parse_args(&["--display", "2"]).unwrap().0,
+            Request::Display {
+                action: Action::Status,
+                display: Some(2),
+                size: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&["install", "--size", "1152x2048"]).unwrap().0,
+            Request::Display {
+                action: Action::Install,
+                display: None,
+                size: Some(Size(1152, 2048)),
+            }
+        );
+        assert_eq!(
+            parse_args(&["uninstall", "--model", "4c23:2450"])
+                .unwrap()
+                .0,
+            Request::Uninstall {
+                vendor: 0x4c23,
+                product: 0x2450
+            }
+        );
+        assert!(parse_args(&["plan", "--display"]).is_err());
+        assert!(parse_args(&["plan", "--display", "2", "--display", "3"]).is_err());
+        assert!(parse_args(&["uninstall", "--display", "2"]).is_err());
+    }
+
+    #[test]
+    fn requires_an_explicit_target_for_multiple_displays() {
+        assert_eq!(
+            select_displays(vec![2, 3], Action::Status, None).unwrap(),
+            vec![2, 3]
+        );
+        assert!(select_displays(vec![2, 3], Action::Install, None).is_err());
+        assert_eq!(
+            select_displays(vec![2, 3], Action::Install, Some(3)).unwrap(),
+            vec![3]
+        );
+        assert!(select_displays(vec![2], Action::Plan, Some(3)).is_err());
+        assert!(select_displays(vec![], Action::Plan, None).is_err());
+    }
 
     #[test]
     fn portrait_plan_uses_unrotated_backing_size() {
@@ -395,6 +554,87 @@ mod tests {
         assert!(xml.contains("<key>DisplayProductID</key><integer>9296</integer>"));
         assert!(xml.contains("<data>AAAQAAAACQAA</data>"));
         assert!(path_for(0x23, 0x50).ends_with("DisplayVendorID-23/DisplayProductID-50"));
+    }
+
+    #[test]
+    fn rejects_generic_and_malformed_model_ids() {
+        assert_eq!(parse_model("4C23:2450").unwrap(), (0x4c23, 0x2450));
+        for value in [
+            "756e6b6e:2450",
+            "4c23:717",
+            "610:2450",
+            "0:0",
+            "1:../2",
+            "+1:2",
+        ] {
+            assert!(parse_model(value).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn override_helper_preserves_unmanaged_paths() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp = Command::new("/usr/bin/mktemp")
+            .args(["-d", "/tmp/fosxed-test.XXXXXX"])
+            .output()
+            .unwrap();
+        assert!(temp.status.success());
+        let temp = Temp(PathBuf::from(
+            String::from_utf8(temp.stdout).unwrap().trim(),
+        ));
+        let root = &temp.0;
+        let owner = crate::platform::uid().to_string();
+        let run = |action, data: &str| {
+            let mut child = override_command(root, &owner, action, 0x4c23, 0x2450)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(data.as_bytes());
+            child.wait_with_output().unwrap()
+        };
+        let xml = profile(0x4c23, 0x2450, Size(4096, 2304));
+        let vendors = root.join(OVERRIDE_SUBDIR);
+        let vendor = vendors.join("DisplayVendorID-4c23");
+        let dest = vendor.join("DisplayProductID-2450");
+        assert!(!run("install", "invalid").status.success());
+        assert!(!dest.exists());
+        let result = run("install", &xml);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read_to_string(&dest).unwrap(), xml);
+        assert!(!run("install", "replacement").status.success());
+        assert!(run("uninstall", "").status.success());
+        assert!(!dest.exists());
+
+        fs::write(&dest, "foreign").unwrap();
+        assert!(!run("uninstall", "").status.success());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "foreign");
+        fs::remove_file(&dest).unwrap();
+        fs::create_dir(&dest).unwrap();
+        assert!(!run("install", &xml).status.success());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        fs::remove_dir(&dest).unwrap();
+
+        fs::set_permissions(&vendor, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!run("install", &xml).status.success());
+        fs::remove_dir(&vendor).unwrap();
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        symlink(&other, &vendor).unwrap();
+        assert!(!run("install", &xml).status.success());
+        assert_eq!(fs::read_dir(other).unwrap().count(), 0);
     }
 
     #[test]
